@@ -13,8 +13,7 @@
 //! moment after the stop.
 
 use std::{
-    fs::{self, File},
-    io::BufWriter,
+    fs,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -25,9 +24,14 @@ use std::{
 };
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
-use image::{RgbaImage, imageops::FilterType};
 use rayon::prelude::*;
 use xcap::Monitor;
+
+pub use crate::encode::Stats;
+use crate::{
+    annotate::Annotator,
+    encode::{self, Format, Frame, Writer, WriterOptions},
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Region {
@@ -45,19 +49,13 @@ pub struct Options {
     pub max_width: u32,
     pub downscale_hidpi: bool,
     pub speed: i32,
+    pub dither: bool,
     pub show_cursor: bool,
+    pub format: Format,
+    pub show_clicks: bool,
+    pub show_keys: bool,
 }
 
-#[derive(Debug, Clone)]
-pub struct Stats {
-    pub path: PathBuf,
-    pub width: u32,
-    pub height: u32,
-    #[allow(dead_code)]
-    pub frames: usize,
-    pub duration: Duration,
-    pub bytes: u64,
-}
 
 struct RawFrame {
     width: u32,
@@ -161,7 +159,7 @@ impl Recording {
             let frames_out = frames_out.clone();
             thread::Builder::new()
                 .name("gify-encoder".into())
-                .spawn(move || encode_loop(rx, &path, region, opts, &cancel, &frames_out))
+                .spawn(move || encode_loop(rx, &path, region, opts, &cancel, frames_out))
                 .map_err(|e| e.to_string())?
         };
 
@@ -257,15 +255,21 @@ fn capture_loop(
     let Some(monitor) = Monitor::all().ok().and_then(|m| m.into_iter().nth(region.monitor)) else {
         return;
     };
+    let origin = (
+        monitor.x().unwrap_or(0) as f32 + region.x as f32,
+        monitor.y().unwrap_or(0) as f32 + region.y as f32,
+    );
+    let marks = Annotator::start(origin, region.width as f32, opts.show_clicks, opts.show_keys);
+    let marks = marks.as_ref();
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        if stream_capture(&monitor, region, opts, tx, stop, clock, frames_in) {
+        if stream_capture(&monitor, region, opts, tx, stop, clock, frames_in, marks) {
             return;
         }
     }
 
-    poll_capture(&monitor, region, opts, tx, stop, clock, frames_in);
+    poll_capture(&monitor, region, opts, tx, stop, clock, frames_in, marks);
 }
 
 /// GPU-backed capture through xcap's recorder. Returns false if the backend
@@ -279,6 +283,7 @@ fn stream_capture(
     stop: &AtomicBool,
     clock: &Clock,
     frames_in: &AtomicUsize,
+    marks: Option<&Annotator>,
 ) -> bool {
     use std::sync::mpsc::RecvTimeoutError;
     use xcap::{CaptureRegion, OutputSize, VideoRecorderOptions};
@@ -319,12 +324,16 @@ fn stream_capture(
                     continue;
                 }
                 last = Some(at);
+                let mut data = frame.raw;
+                if let Some(m) = marks {
+                    m.draw(&mut data, frame.width, frame.height);
+                }
                 push(
                     tx,
                     RawFrame {
                         width: frame.width,
                         height: frame.height,
-                        data: frame.raw,
+                        data,
                         at,
                     },
                     frames_in,
@@ -346,6 +355,7 @@ fn poll_capture(
     stop: &AtomicBool,
     clock: &Clock,
     frames_in: &AtomicUsize,
+    marks: Option<&Annotator>,
 ) {
     let interval = Duration::from_secs_f64(1.0 / opts.fps.max(1) as f64);
     let mut next = Instant::now();
@@ -358,12 +368,16 @@ fn poll_capture(
         let at = clock.now();
         if let Ok(img) = monitor.capture_region(region.x, region.y, region.width, region.height) {
             let (width, height) = img.dimensions();
+            let mut data = img.into_raw();
+            if let Some(m) = marks {
+                m.draw(&mut data, width, height);
+            }
             push(
                 tx,
                 RawFrame {
                     width,
                     height,
-                    data: img.into_raw(),
+                    data,
                     at,
                 },
                 frames_in,
@@ -382,25 +396,6 @@ fn poll_capture(
 // ---------------------------------------------------------------------------
 // Encoding
 // ---------------------------------------------------------------------------
-
-/// A frame waiting for its delay (known only once the next change arrives).
-struct Pending {
-    x: u16,
-    y: u16,
-    w: u16,
-    h: u16,
-    pixels: Vec<u8>,
-    at: Duration,
-}
-
-struct Ready {
-    pending: Pending,
-    delay: u16,
-}
-
-fn centis(d: Duration) -> i64 {
-    (d.as_millis() as i64 + 5) / 10
-}
 
 fn target_size(first: &RawFrame, region: Region, opts: Options) -> (u32, u32) {
     let mut w = first.width;
@@ -423,95 +418,8 @@ fn target_size(first: &RawFrame, region: Region, opts: Options) -> (u32, u32) {
     if opts.max_width > 0 {
         w = w.min(opts.max_width);
     }
-    w = w.clamp(1, u16::MAX as u32);
-    let h = ((first.height as f64 * w as f64 / first.width as f64).round() as u32)
-        .clamp(1, u16::MAX as u32);
-    (w, h)
-}
-
-fn scale(frame: RawFrame, w: u32, h: u32) -> (Vec<u8>, Duration) {
-    if frame.width == w && frame.height == h {
-        return (frame.data, frame.at);
-    }
-    match RgbaImage::from_raw(frame.width, frame.height, frame.data) {
-        Some(img) => {
-            let filter = if frame.width >= w * 2 {
-                FilterType::Triangle
-            } else {
-                FilterType::CatmullRom
-            };
-            (image::imageops::resize(&img, w, h, filter).into_raw(), frame.at)
-        }
-        None => (vec![0; (w * h * 4) as usize], frame.at),
-    }
-}
-
-/// Bounding box of the pixels that differ between two frames.
-fn changed_rect(prev: &[u8], cur: &[u8], w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
-    let stride = (w * 4) as usize;
-    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
-    for y in 0..h {
-        let r = y as usize * stride;
-        let a = &prev[r..r + stride];
-        let b = &cur[r..r + stride];
-        if a == b {
-            continue;
-        }
-        let first = a
-            .chunks_exact(4)
-            .zip(b.chunks_exact(4))
-            .position(|(p, q)| p != q)
-            .unwrap_or(0) as u32;
-        let last = (w - 1)
-            - a.chunks_exact(4)
-                .rev()
-                .zip(b.chunks_exact(4).rev())
-                .position(|(p, q)| p != q)
-                .unwrap_or(0) as u32;
-        y0 = y0.min(y);
-        y1 = y;
-        x0 = x0.min(first);
-        x1 = x1.max(last);
-    }
-    (y0 != u32::MAX).then(|| (x0, y0, x1 - x0 + 1, y1 - y0 + 1))
-}
-
-fn crop(src: &[u8], w: u32, x: u32, y: u32, cw: u32, ch: u32) -> Vec<u8> {
-    let stride = (w * 4) as usize;
-    let mut out = Vec::with_capacity((cw * ch * 4) as usize);
-    for row in y..y + ch {
-        let start = row as usize * stride + x as usize * 4;
-        out.extend_from_slice(&src[start..start + cw as usize * 4]);
-    }
-    out
-}
-
-fn flush(
-    encoder: &mut gif::Encoder<BufWriter<File>>,
-    ready: &mut Vec<Ready>,
-    speed: i32,
-    frames_out: &AtomicUsize,
-) -> Result<(), String> {
-    if ready.is_empty() {
-        return Ok(());
-    }
-    let frames: Vec<gif::Frame<'static>> = ready
-        .par_drain(..)
-        .map(|mut r| {
-            let p = &mut r.pending;
-            let mut f = gif::Frame::from_rgba_speed(p.w, p.h, &mut p.pixels, speed);
-            f.left = p.x;
-            f.top = p.y;
-            f.delay = r.delay;
-            f.dispose = gif::DisposalMethod::Keep;
-            f
-        })
-        .collect();
-    for f in &frames {
-        encoder.write_frame(f).map_err(|e| e.to_string())?;
-        frames_out.fetch_add(1, Ordering::Relaxed);
-    }
-    Ok(())
+    let h = ((first.height as f64 * w as f64 / first.width as f64).round() as u32).max(1);
+    encode::fit_size(opts.format, w, h)
 }
 
 fn encode_loop(
@@ -520,9 +428,9 @@ fn encode_loop(
     region: Region,
     opts: Options,
     cancel: &AtomicBool,
-    frames_out: &AtomicUsize,
+    frames_out: Arc<AtomicUsize>,
 ) -> Result<Stats, String> {
-    let tmp = path.with_extension("gif.part");
+    let tmp = path.with_extension(format!("part.{}", opts.format.ext()));
     let result = encode_inner(&rx, &tmp, region, opts, cancel, frames_out);
     match result {
         Ok(mut stats) => {
@@ -544,16 +452,11 @@ fn encode_inner(
     region: Region,
     opts: Options,
     cancel: &AtomicBool,
-    frames_out: &AtomicUsize,
+    frames_out: Arc<AtomicUsize>,
 ) -> Result<Stats, String> {
     let batch = rayon::current_num_threads().clamp(2, 16);
     let mut size: Option<(u32, u32)> = None;
-    let mut encoder: Option<gif::Encoder<BufWriter<File>>> = None;
-    let mut canvas: Vec<u8> = Vec::new();
-    let mut pending: Option<Pending> = None;
-    let mut ready: Vec<Ready> = Vec::new();
-    let mut t0: Option<Duration> = None;
-    let mut frames = 0usize;
+    let mut writer: Option<Writer> = None;
     let mut end: Option<Duration> = None;
 
     while end.is_none() {
@@ -581,91 +484,55 @@ fn encode_inner(
         }
 
         let (w, h) = *size.get_or_insert_with(|| target_size(&raw[0], region, opts));
-        if encoder.is_none() {
-            let file = File::create(tmp).map_err(|e| e.to_string())?;
-            let mut enc = gif::Encoder::new(BufWriter::with_capacity(1 << 20, file), w as u16, h as u16, &[])
-                .map_err(|e| e.to_string())?;
-            enc.set_repeat(gif::Repeat::Infinite).map_err(|e| e.to_string())?;
-            encoder = Some(enc);
-        }
-
-        let scaled: Vec<(Vec<u8>, Duration)> =
-            raw.into_par_iter().map(|f| scale(f, w, h)).collect();
-
-        for (px, at) in scaled {
-            let base = *t0.get_or_insert(at);
-            let at = at.saturating_sub(base);
-            let rect = if canvas.is_empty() {
-                Some((0, 0, w, h))
-            } else {
-                changed_rect(&canvas, &px, w, h)
+        if writer.is_none() {
+            let wo = WriterOptions {
+                width: w,
+                height: h,
+                speed: opts.speed,
+                dither: opts.dither,
+                fps: opts.fps,
+                bitrate: 0,
             };
-            let Some((x, y, cw, ch)) = rect else {
-                continue; // identical frame: the previous one simply lasts longer
-            };
-            let pixels = if (cw, ch) == (w, h) {
-                px.clone()
-            } else {
-                crop(&px, w, x, y, cw, ch)
-            };
-            canvas = px;
-            if let Some(p) = pending.take() {
-                let delay = (centis(at) - centis(p.at)).max(2) as u16;
-                ready.push(Ready { pending: p, delay });
-            }
-            pending = Some(Pending {
-                x: x as u16,
-                y: y as u16,
-                w: cw as u16,
-                h: ch as u16,
-                pixels,
-                at,
-            });
-            frames += 1;
+            writer = Some(Writer::create(opts.format, tmp, wo, frames_out.clone())?);
         }
-
-        if ready.len() >= batch {
-            flush(encoder.as_mut().unwrap(), &mut ready, opts.speed, frames_out)?;
-        }
+        let frames: Vec<Frame> = raw
+            .into_par_iter()
+            .map(|f| Frame {
+                rgba: encode::resize(f.data, f.width, f.height, w, h),
+                at: f.at,
+            })
+            .collect();
+        writer.as_mut().unwrap().push(frames)?;
     }
 
     if cancel.load(Ordering::Acquire) {
         return Err("Annulé".into());
     }
-    let (Some(mut enc), Some((w, h)), Some(base)) = (encoder, size, t0) else {
+    let (Some(writer), Some((w, h))) = (writer, size) else {
         return Err("Aucune image capturée. Vérifiez l'autorisation d'enregistrement de l'écran.".into());
     };
-
-    let end_at = end
-        .map(|e| e.saturating_sub(base))
-        .unwrap_or_default();
-    if let Some(p) = pending.take() {
-        let min_end = p.at + Duration::from_secs_f64(1.0 / opts.fps.max(1) as f64);
-        let delay = (centis(end_at.max(min_end)) - centis(p.at)).max(2) as u16;
-        ready.push(Ready { pending: p, delay });
-    }
-    flush(&mut enc, &mut ready, opts.speed, frames_out)?;
-    drop(enc);
-
+    let written = writer.finish(end)?;
     Ok(Stats {
         path: tmp.to_path_buf(),
         width: w,
         height: h,
-        frames,
-        duration: end_at,
+        frames: written.frames,
+        duration: written.duration,
         bytes: 0,
+        poster: written.poster,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
 
     /// Records two seconds of the primary screen. Needs screen-recording
     /// permission, so it only runs on demand: `cargo test -- --ignored`.
-    #[test]
-    #[ignore]
-    fn records_real_gif() {
+    /// Records two seconds of the primary screen. Needs screen-recording
+    /// permission, so it only runs on demand: `cargo test -- --ignored`.
+    fn record(format: Format) -> Stats {
         let monitors = Monitor::all().unwrap();
         let index = monitors.iter().position(|m| m.is_primary().unwrap()).unwrap();
         let m = &monitors[index];
@@ -681,19 +548,48 @@ mod tests {
             max_width: 0,
             downscale_hidpi: true,
             speed: 10,
+            dither: false,
             show_cursor: true,
+            format,
+            show_clicks: false,
+            show_keys: false,
         };
-        let path = std::env::temp_dir().join("gify-test.gif");
-        let mut rec = Recording::start(region, opts, path.clone()).unwrap();
+        let path = std::env::temp_dir().join(format!("gify-test-real.{}", format.ext()));
+        let mut rec = Recording::start(region, opts, path).unwrap();
         std::thread::sleep(Duration::from_secs(2));
         let t = Instant::now();
         rec.stop();
         let stats = rec.finish().unwrap();
-        eprintln!("{stats:?} finalised in {:?}", t.elapsed());
+        eprintln!(
+            "{} {}x{} {} frames {:?} {} bytes, finalised in {:?}",
+            stats.path.display(),
+            stats.width,
+            stats.height,
+            stats.frames,
+            stats.duration,
+            stats.bytes,
+            t.elapsed()
+        );
         assert!(stats.frames >= 1);
         assert!(stats.bytes > 0);
-        let decoder = gif::DecodeOptions::new().read_info(File::open(&path).unwrap()).unwrap();
+        stats
+    }
+
+    #[test]
+    #[ignore]
+    fn records_real_gif() {
+        let stats = record(Format::Gif);
+        let decoder = gif::DecodeOptions::new().read_info(File::open(&stats.path).unwrap()).unwrap();
         assert_eq!(decoder.width() as u32, stats.width);
+    }
+
+    #[test]
+    #[ignore]
+    fn records_real_mp4() {
+        let stats = record(Format::Mp4);
+        let mut src = encode::Source::open(&stats.path).unwrap();
+        assert_eq!(src.width, stats.width);
+        assert!(src.next_frame().unwrap().is_some());
     }
 
     #[test]
@@ -716,19 +612,4 @@ mod tests {
         assert!(t <= wall.elapsed() - paused_for + Duration::from_millis(1), "{t:?}");
     }
 
-    #[test]
-    fn diff_finds_bounding_box() {
-        let (w, h) = (8u32, 6u32);
-        let a = vec![0u8; (w * h * 4) as usize];
-        let mut b = a.clone();
-        for (x, y) in [(2u32, 1u32), (5, 4)] {
-            let i = ((y * w + x) * 4) as usize;
-            b[i] = 255;
-        }
-        assert_eq!(changed_rect(&a, &b, w, h), Some((2, 1, 4, 4)));
-        assert_eq!(changed_rect(&a, &a, w, h), None);
-        let c = crop(&b, w, 2, 1, 4, 4);
-        assert_eq!(c.len(), 4 * 4 * 4);
-        assert_eq!(c[0], 255);
-    }
 }

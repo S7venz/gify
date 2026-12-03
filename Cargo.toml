@@ -1,6 +1,6 @@
 [package]
 name = "gify"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
@@ -21,6 +21,12 @@ tao = "0.38.0"
 tray-icon = "0.28.0"
 xcap = "0.9.11"
 raw-window-handle = "0.6"
+color_quant = "1.1"
+openh264 = "0.9"
+mp4 = "0.14"
+bytes = "1"
+device_query = "4"
+ab_glyph = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5.4"

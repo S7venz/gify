@@ -5,6 +5,7 @@
 use std::{
     io::{BufRead, BufReader, Write},
     net::{SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     str::FromStr,
     time::{Duration, Instant, SystemTime},
@@ -17,10 +18,11 @@ use tao::{
 };
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
+    menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu},
 };
 
 use crate::{
+    clipboard,
     config::Config,
     icon_art::{IconStyle, render_icon},
     platform,
@@ -31,7 +33,7 @@ use crate::{
 const IPC_PORT: u16 = 47291;
 
 enum UserEvent {
-    Hotkey,
+    Hotkey(u32),
     Tray(TrayIconEvent),
     Menu(MenuEvent),
     Command(String),
@@ -51,6 +53,9 @@ pub fn send_to_running(cmd: &str) -> bool {
 
 struct Items {
     capture: MenuItem,
+    repeat: MenuItem,
+    recent: Submenu,
+    recent_items: Vec<(MenuItem, PathBuf)>,
     folder: MenuId,
     settings: MenuId,
     quit: MenuId,
@@ -61,6 +66,7 @@ struct Daemon {
     config_stamp: Option<SystemTime>,
     hotkeys: GlobalHotKeyManager,
     hotkey: Option<HotKey>,
+    hotkey_repeat: Option<HotKey>,
     tray: Option<TrayIcon>,
     items: Option<Items>,
     capture: Option<Child>,
@@ -71,10 +77,10 @@ fn config_stamp() -> Option<SystemTime> {
     std::fs::metadata(Config::path()).and_then(|m| m.modified()).ok()
 }
 
-fn spawn_self(arg: &str, piped: bool) -> Option<Child> {
+fn spawn_self(args: &[&str], piped: bool) -> Option<Child> {
     let exe = std::env::current_exe().ok()?;
     let mut cmd = Command::new(exe);
-    cmd.arg(arg);
+    cmd.args(args);
     if piped {
         cmd.stdin(Stdio::piped());
     }
@@ -95,20 +101,44 @@ fn alive(child: &mut Option<Child>) -> bool {
 }
 
 impl Daemon {
-    fn toggle_capture(&mut self) {
+    /// Start a capture, or stop the one in progress. `repeat` records the
+    /// previous region again.
+    fn toggle_capture(&mut self, repeat: bool) {
         if alive(&mut self.capture) {
             if let Some(stdin) = self.capture.as_mut().and_then(|c| c.stdin.as_mut()) {
                 let _ = stdin.write_all(b"stop\n");
                 let _ = stdin.flush();
             }
+        } else if repeat {
+            self.capture = spawn_self(&["capture", "--last"], true);
         } else {
-            self.capture = spawn_self("capture", true);
+            self.capture = spawn_self(&["capture"], true);
         }
     }
 
     fn open_settings(&mut self) {
         if !alive(&mut self.settings) {
-            self.settings = spawn_self("settings", false);
+            self.settings = spawn_self(&["settings"], false);
+        }
+    }
+
+    /// The five most recent captures, newest first.
+    fn refresh_recent(&mut self) {
+        let Some(items) = &mut self.items else { return };
+        for (item, _) in items.recent_items.drain(..) {
+            let _ = items.recent.remove(&item);
+        }
+        while items.recent.remove_at(0).is_some() {}
+        let files = recent_files(&self.config.save_dir, 5);
+        if files.is_empty() {
+            let none = MenuItem::new("Aucune capture", false, None);
+            let _ = items.recent.append(&none);
+            return;
+        }
+        for path in files {
+            let item = MenuItem::new(recent_label(&path), true, None);
+            let _ = items.recent.append(&item);
+            items.recent_items.push((item, path));
         }
     }
 
@@ -118,18 +148,28 @@ impl Daemon {
     }
 
     fn apply_hotkey(&mut self) {
-        if let Some(old) = self.hotkey.take() {
+        for old in [self.hotkey.take(), self.hotkey_repeat.take()].into_iter().flatten() {
             let _ = self.hotkeys.unregister(old);
         }
         let label = pretty_hotkey(&self.config.hotkey);
         match HotKey::from_str(&self.config.hotkey) {
             Ok(hk) if self.hotkeys.register(hk).is_ok() => {
                 self.hotkey = Some(hk);
-                self.set_labels(&format!("Nouveau GIF   {label}"), &format!("gify — {label}"));
+                self.set_labels(&format!("Nouvelle capture   {label}"), &format!("gify — {label}"));
             }
             _ => {
-                self.set_labels("Nouveau GIF", "gify — raccourci indisponible");
+                self.set_labels("Nouvelle capture", "gify — raccourci indisponible");
             }
+        }
+        let repeat_label = match HotKey::from_str(&self.config.hotkey_repeat) {
+            Ok(hk) if !self.config.hotkey_repeat.is_empty() && self.hotkeys.register(hk).is_ok() => {
+                self.hotkey_repeat = Some(hk);
+                format!("Refaire la dernière zone   {}", pretty_hotkey(&self.config.hotkey_repeat))
+            }
+            _ => "Refaire la dernière zone".to_string(),
+        };
+        if let Some(items) = &self.items {
+            items.repeat.set_text(repeat_label);
         }
     }
 
@@ -168,7 +208,8 @@ impl Daemon {
         }
         self.config_stamp = stamp;
         let new = Config::load();
-        let hotkey_changed = new.hotkey != self.config.hotkey;
+        let hotkey_changed = new.hotkey != self.config.hotkey || new.hotkey_repeat != self.config.hotkey_repeat;
+        let folder_changed = new.save_dir != self.config.save_dir;
         let autostart_changed = new.launch_at_login != self.config.launch_at_login;
         self.config = new;
         if hotkey_changed {
@@ -177,16 +218,24 @@ impl Daemon {
         if autostart_changed {
             self.apply_autostart();
         }
+        if folder_changed {
+            self.refresh_recent();
+        }
     }
 
     fn build_tray(&mut self) {
-        let capture = MenuItem::new("Nouveau GIF", true, None);
+        let capture = MenuItem::new("Nouvelle capture", true, None);
+        let repeat = MenuItem::new("Refaire la dernière zone", true, None);
+        let recent = Submenu::new("Récentes", true);
         let folder = MenuItem::new("Ouvrir le dossier", true, None);
         let settings = MenuItem::new("Réglages…", true, None);
         let quit = MenuItem::new("Quitter gify", true, None);
         let menu = Menu::new();
         let _ = menu.append_items(&[
             &capture,
+            &repeat,
+            &PredefinedMenuItem::separator(),
+            &recent,
             &folder,
             &PredefinedMenuItem::separator(),
             &settings,
@@ -221,8 +270,53 @@ impl Daemon {
             settings: settings.id().clone(),
             quit: quit.id().clone(),
             capture,
+            repeat,
+            recent,
+            recent_items: Vec::new(),
         });
+        self.refresh_recent();
     }
+}
+
+fn recent_files(dir: &Path, n: usize) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+            let ok = (name.ends_with(".gif") || name.ends_with(".mp4")) && !name.contains(".part.");
+            ok.then(|| Some((e.metadata().ok()?.modified().ok()?, path)))?
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.into_iter().take(n).map(|(_, p)| p).collect()
+}
+
+/// "Aujourd'hui 10:42 · GIF · 612 Ko"
+fn recent_label(path: &Path) -> String {
+    use chrono::{DateTime, Datelike, Local};
+    const MONTHS: [&str; 12] = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
+    let meta = std::fs::metadata(path).ok();
+    let when = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .map(|t| {
+            let t: DateTime<Local> = t.into();
+            let today = Local::now().date_naive();
+            let day = if t.date_naive() == today {
+                "Aujourd'hui".to_string()
+            } else if today.pred_opt() == Some(t.date_naive()) {
+                "Hier".to_string()
+            } else {
+                format!("{} {}", t.day(), MONTHS[t.month0() as usize])
+            };
+            format!("{day} {}", t.format("%H:%M"))
+        })
+        .unwrap_or_default();
+    let kind = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_uppercase();
+    let size = meta.map(|m| crate::theme::format_bytes(m.len())).unwrap_or_default();
+    format!("{when} · {kind} · {size}")
 }
 
 pub fn run() {
@@ -243,7 +337,7 @@ pub fn run() {
     let proxy = event_loop.create_proxy();
     GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
         if e.state == HotKeyState::Pressed {
-            let _ = proxy.send_event(UserEvent::Hotkey);
+            let _ = proxy.send_event(UserEvent::Hotkey(e.id));
         }
     }));
     let proxy = event_loop.create_proxy();
@@ -280,6 +374,7 @@ pub fn run() {
         config_stamp: config_stamp(),
         hotkeys,
         hotkey: None,
+        hotkey_repeat: None,
         tray: None,
         items: None,
         capture: None,
@@ -298,20 +393,30 @@ pub fn run() {
                 }
             }
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
-                alive(&mut daemon.capture);
+                let was_capturing = daemon.capture.is_some();
+                if was_capturing && !alive(&mut daemon.capture) {
+                    daemon.refresh_recent();
+                }
                 alive(&mut daemon.settings);
                 daemon.reload_if_changed();
             }
-            Event::UserEvent(UserEvent::Hotkey) => daemon.toggle_capture(),
+            Event::UserEvent(UserEvent::Hotkey(id)) => {
+                let repeat = daemon.hotkey_repeat.is_some_and(|h| h.id() == id);
+                daemon.toggle_capture(repeat);
+            }
             Event::UserEvent(UserEvent::Tray(TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            })) if !cfg!(target_os = "macos") => daemon.toggle_capture(),
+            })) if !cfg!(target_os = "macos") => daemon.toggle_capture(false),
             Event::UserEvent(UserEvent::Menu(e)) => {
                 let Some(items) = &daemon.items else { return };
                 if e.id == *items.capture.id() {
-                    daemon.toggle_capture();
+                    daemon.toggle_capture(false);
+                } else if e.id == *items.repeat.id() {
+                    daemon.toggle_capture(true);
+                } else if let Some((_, path)) = items.recent_items.iter().find(|(i, _)| *i.id() == e.id) {
+                    let _ = clipboard::copy_file(path);
                 } else if e.id == items.folder {
                     daemon.open_folder();
                 } else if e.id == items.settings {
@@ -326,7 +431,8 @@ pub fn run() {
                 }
             }
             Event::UserEvent(UserEvent::Command(cmd)) => match cmd.as_str() {
-                "capture" => daemon.toggle_capture(),
+                "capture" => daemon.toggle_capture(false),
+                "last" => daemon.toggle_capture(true),
                 "settings" => daemon.open_settings(),
                 _ => {}
             },

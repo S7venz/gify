@@ -2,6 +2,8 @@ use std::{fs, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::encode::Format;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StopMode {
@@ -60,6 +62,19 @@ pub struct Config {
     pub show_preview: bool,
     pub launch_at_login: bool,
     pub appearance: Appearance,
+    /// Second hotkey: record the last region again, without selecting.
+    pub hotkey_repeat: String,
+    pub format: Format,
+    /// Error diffusion for smoother gradients (GIF).
+    pub dither: bool,
+    /// Shrink the file under this many megabytes after recording. 0 = no limit.
+    pub size_limit_mb: u32,
+    /// Seconds of countdown before recording starts. 0 = none.
+    pub countdown_secs: u32,
+    /// Show handles to adjust the region, then start with Enter.
+    pub confirm_region: bool,
+    pub show_clicks: bool,
+    pub show_keys: bool,
 }
 
 impl Default for Config {
@@ -78,6 +93,14 @@ impl Default for Config {
             show_preview: true,
             launch_at_login: false,
             appearance: Appearance::System,
+            hotkey_repeat: "Alt+Shift+R".into(),
+            format: Format::Gif,
+            dither: false,
+            size_limit_mb: 10,
+            countdown_secs: 0,
+            confirm_region: false,
+            show_clicks: false,
+            show_keys: false,
         }
     }
 }
@@ -111,6 +134,10 @@ impl Config {
         }
     }
 
+    pub fn size_limit(&self) -> Option<u64> {
+        (self.size_limit_mb > 0).then(|| self.size_limit_mb as u64 * 1000 * 1000)
+    }
+
     /// Seconds after which a recording is cut automatically.
     pub fn time_limit(&self) -> u32 {
         match self.stop_mode {
@@ -133,4 +160,35 @@ fn default_save_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
         .join("gify")
         .join("captures")
+}
+
+/// The region of the previous recording, kept apart from the settings so
+/// that saving it does not look like a settings change to the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LastRegion {
+    pub monitor: usize,
+    /// Monitor units (points on macOS, pixels elsewhere).
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl LastRegion {
+    fn path() -> PathBuf {
+        app_dir().join("last-region.json")
+    }
+
+    pub fn load() -> Option<Self> {
+        fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn save(&self) {
+        let _ = fs::create_dir_all(app_dir());
+        if let Ok(json) = serde_json::to_string(self) {
+            let _ = fs::write(Self::path(), json);
+        }
+    }
 }

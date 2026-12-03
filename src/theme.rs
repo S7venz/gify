@@ -107,7 +107,7 @@ pub fn palette(ctx: &egui::Context) -> &'static Palette {
 
 // -- Type ----------------------------------------------------------------------
 
-static GEIST: &[u8] = include_bytes!("../assets/fonts/Geist.ttf");
+pub(crate) static GEIST: &[u8] = include_bytes!("../assets/fonts/Geist.ttf");
 static GEIST_MONO: &[u8] = include_bytes!("../assets/fonts/GeistMono.ttf");
 
 fn family(name: &str) -> FontFamily {
@@ -160,7 +160,13 @@ pub fn install(ctx: &egui::Context, appearance: Appearance) {
         .iter()
         .find_map(|p| std::fs::read(p).ok())
         .map(|data| {
-            fonts.font_data.insert("symbols".into(), Arc::new(FontData::from_owned(data)));
+            // Apple Symbols draws ⌥ ⇧ ⌘ small next to Geist: scale them up.
+            let tweak = FontTweak {
+                scale: 1.3,
+                y_offset_factor: -0.06,
+                ..Default::default()
+            };
+            fonts.font_data.insert("symbols".into(), Arc::new(FontData::from_owned(data).tweak(tweak)));
             "symbols".to_string()
         });
     #[cfg(not(target_os = "macos"))]

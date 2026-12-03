@@ -7,7 +7,7 @@ use eframe::egui::{self, CornerRadius, Event, Key, Margin, RichText, Stroke, Vec
 use global_hotkey::hotkey::HotKey;
 
 use crate::{
-    config::{Appearance, Config, MANUAL_CAP_SECS, Quality, StopMode},
+    config::{Appearance, Config, Format, MANUAL_CAP_SECS, Quality, StopMode},
     platform,
     theme::{self, Kind},
 };
@@ -16,7 +16,7 @@ pub fn run() -> eframe::Result<()> {
     let mut viewport = ViewportBuilder::default()
         .with_title("Réglages")
         .with_app_id("gify")
-        .with_inner_size([480.0, 760.0])
+        .with_inner_size([480.0, 820.0])
         .with_min_inner_size([440.0, 480.0])
         .with_icon(crate::app_icon());
     if cfg!(target_os = "macos") {
@@ -42,17 +42,24 @@ pub fn run() -> eframe::Result<()> {
             Ok(Box::new(SettingsApp {
                 saved: config.clone(),
                 config,
-                recording_hotkey: false,
+                recording_hotkey: None,
                 hotkey_error: None,
             }))
         }),
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HotkeyField {
+    Main,
+    Repeat,
+}
+
 struct SettingsApp {
     config: Config,
     saved: Config,
-    recording_hotkey: bool,
+    /// Which hotkey is being recorded, if any.
+    recording_hotkey: Option<HotkeyField>,
     hotkey_error: Option<String>,
 }
 
@@ -68,7 +75,7 @@ impl eframe::App for SettingsApp {
 
 impl SettingsApp {
     fn draw(&mut self, ui: &mut egui::Ui) {
-        if self.recording_hotkey {
+        if self.recording_hotkey.is_some() {
             self.capture_hotkey(ui.ctx());
         }
         let p = theme::palette(ui.ctx());
@@ -118,7 +125,11 @@ impl SettingsApp {
     fn capture_group(&mut self, ui: &mut egui::Ui) {
         theme::group(ui, |ui| {
             theme::row(ui, "Raccourci", Some("Démarre la capture, puis l'arrête."), |ui| {
-                self.hotkey_button(ui);
+                self.hotkey_button(ui, HotkeyField::Main);
+            });
+            theme::divider(ui);
+            theme::row(ui, "Refaire la dernière zone", Some("Relance sur la même zone, sans la choisir."), |ui| {
+                self.hotkey_button(ui, HotkeyField::Repeat);
             });
             theme::divider(ui);
             theme::row(ui, "Arrêt", None, |ui| {
@@ -149,16 +160,39 @@ impl SettingsApp {
                     theme::row(ui, "Durée maximale", Some(&desc), |_| {});
                 }
             }
+            theme::divider(ui);
+            theme::row(ui, "Compte à rebours", None, |ui| {
+                theme::segmented(ui, &mut self.config.countdown_secs, &[(0, "Aucun"), (3, "3 s"), (5, "5 s")]);
+            });
+            theme::divider(ui);
+            theme::row(ui, "Ajuster la zone avant de lancer", Some("Poignées sur la zone, puis Entrée."), |ui| {
+                theme::toggle(ui, &mut self.config.confirm_region)
+            });
         });
         if let Some(err) = &self.hotkey_error {
             theme::footnote(ui, err);
-        } else if self.recording_hotkey {
+        } else if self.recording_hotkey.is_some() {
             theme::footnote(ui, "Appuyez sur la combinaison voulue. Échap pour annuler.");
+        } else if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            theme::footnote(
+                ui,
+                "Sous Wayland, les raccourcis globaux ne sont pas disponibles. Associez « gify --capture » et « gify --last » à des raccourcis dans les réglages du bureau.",
+            );
         }
     }
 
     fn render_group(&mut self, ui: &mut egui::Ui) {
+        let gif = self.config.format == Format::Gif;
         theme::group(ui, |ui| {
+            theme::row(
+                ui,
+                "Format",
+                Some(if gif { "Animé partout, plus lourd." } else { "Vidéo H.264, bien plus légère." }),
+                |ui| {
+                    theme::segmented(ui, &mut self.config.format, &[(Format::Gif, "GIF"), (Format::Mp4, "MP4")]);
+                },
+            );
+            theme::divider(ui);
             theme::row(ui, "Images par seconde", None, |ui| {
                 theme::segmented(ui, &mut self.config.fps, &[(10, "10"), (15, "15"), (20, "20"), (30, "30")]);
             });
@@ -170,14 +204,20 @@ impl SettingsApp {
                     &[(0, "Originale"), (1280, "1280"), (960, "960"), (640, "640")],
                 );
             });
-            theme::divider(ui);
-            theme::row(ui, "Couleurs", None, |ui| {
-                theme::segmented(
-                    ui,
-                    &mut self.config.quality,
-                    &[(Quality::Fast, "Rapide"), (Quality::Balanced, "Équilibré"), (Quality::Fine, "Fin")],
-                );
-            });
+            if gif {
+                theme::divider(ui);
+                theme::row(ui, "Couleurs", None, |ui| {
+                    theme::segmented(
+                        ui,
+                        &mut self.config.quality,
+                        &[(Quality::Fast, "Rapide"), (Quality::Balanced, "Équilibré"), (Quality::Fine, "Fin")],
+                    );
+                });
+                theme::divider(ui);
+                theme::row(ui, "Tramage", Some("Dégradés plus doux, fichier plus lourd."), |ui| {
+                    theme::toggle(ui, &mut self.config.dither)
+                });
+            }
             theme::divider(ui);
             let label = if cfg!(target_os = "macos") { "Taille 1× sur écran Retina" } else { "Taille 1× sur écran haute densité" };
             theme::row(ui, label, Some("Fichier quatre fois plus léger."), |ui| {
@@ -187,7 +227,16 @@ impl SettingsApp {
                 theme::divider(ui);
                 theme::row(ui, "Afficher le curseur", None, |ui| theme::toggle(ui, &mut self.config.show_cursor));
             }
+            theme::divider(ui);
+            theme::row(ui, "Afficher les clics", None, |ui| theme::toggle(ui, &mut self.config.show_clicks));
+            theme::divider(ui);
+            theme::row(ui, "Afficher les raccourcis clavier", Some("Seulement les raccourcis, jamais la saisie."), |ui| {
+                theme::toggle(ui, &mut self.config.show_keys)
+            });
         });
+        if cfg!(target_os = "macos") && (self.config.show_clicks || self.config.show_keys) {
+            theme::footnote(ui, "macOS demandera l'accès Accessibilité au premier enregistrement.");
+        }
     }
 
     fn after_group(&mut self, ui: &mut egui::Ui) {
@@ -195,12 +244,21 @@ impl SettingsApp {
             theme::row(
                 ui,
                 "Copier dans le presse-papiers",
-                Some("Le fichier GIF, prêt à coller dans Discord ou Slack."),
+                Some("Le fichier, prêt à coller dans Discord ou Slack."),
                 |ui| theme::toggle(ui, &mut self.config.copy_to_clipboard),
             );
             theme::divider(ui);
             theme::row(ui, "Afficher l'aperçu", None, |ui| theme::toggle(ui, &mut self.config.show_preview));
+            theme::divider(ui);
+            theme::row(ui, "Taille maximale", None, |ui| {
+                theme::segmented(
+                    ui,
+                    &mut self.config.size_limit_mb,
+                    &[(0, "Libre"), (10, "10 Mo"), (25, "25 Mo"), (50, "50 Mo")],
+                );
+            });
         });
+        theme::footnote(ui, "Au-delà, le fichier est réduit. 10 Mo : la limite d'envoi de Discord sans Nitro.");
     }
 
     fn system_group(&mut self, ui: &mut egui::Ui) {
@@ -244,20 +302,27 @@ impl SettingsApp {
         });
     }
 
-    fn hotkey_button(&mut self, ui: &mut egui::Ui) {
+    fn hotkey_button(&mut self, ui: &mut egui::Ui, field: HotkeyField) {
         let p = theme::palette(ui.ctx());
-        let (text, color) = if self.recording_hotkey {
+        let recording = self.recording_hotkey == Some(field);
+        let value = match field {
+            HotkeyField::Main => &self.config.hotkey,
+            HotkeyField::Repeat => &self.config.hotkey_repeat,
+        };
+        let (text, color) = if recording {
             ("…".to_string(), p.text2)
+        } else if value.is_empty() {
+            ("Aucun".to_string(), p.text2)
         } else {
-            (pretty_hotkey(&self.config.hotkey), p.text)
+            (pretty_hotkey(value), p.text)
         };
         let button = egui::Button::new(RichText::new(text).font(theme::mono(12.0)).color(color))
-            .fill(if self.recording_hotkey { p.group } else { p.control })
-            .stroke(Stroke::new(1.0, if self.recording_hotkey { p.focus } else { p.hairline }))
+            .fill(if recording { p.group } else { p.control })
+            .stroke(Stroke::new(1.0, if recording { p.focus } else { p.hairline }))
             .corner_radius(CornerRadius::same(6))
             .min_size(Vec2::new(64.0, 26.0));
         if ui.add(button).clicked() {
-            self.recording_hotkey = !self.recording_hotkey;
+            self.recording_hotkey = if recording { None } else { Some(field) };
             self.hotkey_error = None;
         }
     }
@@ -274,8 +339,9 @@ impl SettingsApp {
             else {
                 continue;
             };
+            let Some(field) = self.recording_hotkey else { return };
             if key == Key::Escape && modifiers.is_none() {
-                self.recording_hotkey = false;
+                self.recording_hotkey = None;
                 return;
             }
             let mut parts: Vec<&str> = Vec::new();
@@ -304,12 +370,23 @@ impl SettingsApp {
             };
             match HotKey::from_str(&combo) {
                 Ok(_) => {
-                    self.config.hotkey = combo;
-                    self.hotkey_error = None;
+                    let other = match field {
+                        HotkeyField::Main => &self.config.hotkey_repeat,
+                        HotkeyField::Repeat => &self.config.hotkey,
+                    };
+                    if HotKey::from_str(other).ok() == HotKey::from_str(&combo).ok() {
+                        self.hotkey_error = Some("Ce raccourci est déjà utilisé par l'autre action.".into());
+                    } else {
+                        match field {
+                            HotkeyField::Main => self.config.hotkey = combo,
+                            HotkeyField::Repeat => self.config.hotkey_repeat = combo,
+                        }
+                        self.hotkey_error = None;
+                    }
                 }
                 Err(_) => self.hotkey_error = Some(format!("Touche non prise en charge : {name}")),
             }
-            self.recording_hotkey = false;
+            self.recording_hotkey = None;
             return;
         }
         ctx.request_repaint();
@@ -366,10 +443,10 @@ mod previews {
         std::fs::create_dir_all(&dir).unwrap();
         for (tag, appearance) in [("dark", Appearance::Dark), ("light", Appearance::Light)] {
             let config = Config { appearance, ..Config::default() };
-            let mut app = SettingsApp { saved: config.clone(), config, recording_hotkey: false, hotkey_error: None };
+            let mut app = SettingsApp { saved: config.clone(), config, recording_hotkey: None, hotkey_error: None };
             let mut installed = false;
             let mut h = Harness::builder()
-                .with_size(Vec2::new(480.0, 860.0))
+                .with_size(Vec2::new(480.0, 1500.0))
                 .with_pixels_per_point(2.0)
                 .wgpu()
                 .build_ui(move |ui| {
