@@ -1,0 +1,52 @@
+[package]
+name = "gify"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+auto-launch = "0.6.0"
+chrono = "0.4.45"
+crossbeam-channel = "0.5.17"
+dirs = "7.0.0"
+eframe = { version = "0.35.0", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+egui_extras = { version = "0.35.0", default-features = false, features = ["image", "file", "gif"] }
+gif = "0.14.2"
+global-hotkey = "0.11.0"
+image = { version = "0.25", default-features = false, features = ["gif", "png", "rayon"] }
+rayon = "1.12.0"
+rfd = "0.18.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tao = "0.38.0"
+tray-icon = "0.28.0"
+xcap = "0.9.11"
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win = "5.4"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = "0.30"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSString", "NSURL", "NSGeometry"] }
+objc2-app-kit = { version = "0.3", features = ["NSPasteboard", "NSView", "NSWindow", "NSResponder", "NSEvent", "NSScreen"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[dev-dependencies]
+egui_kittest = { version = "0.35", features = ["wgpu", "snapshot"] }
