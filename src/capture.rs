@@ -193,7 +193,11 @@ enum Phase {
     Arming {
         region: Region,
         area: Rect,
+        /// When the window reached the HUD size (or when it was asked to).
         since: Instant,
+        /// False while the window is still at its previous (full screen) size:
+        /// nothing is drawn until then, so the HUD never flashes in large.
+        sized: bool,
     },
     Recording {
         rec: Recording,
@@ -281,6 +285,7 @@ pub fn run(repeat: bool) -> eframe::Result<()> {
             },
             area,
             since: Instant::now(),
+            sized: true,
         }
     } else {
         // Freeze the screen and list windows before any window of ours exists.
@@ -448,7 +453,7 @@ impl eframe::App for CaptureApp {
         self.phase = match phase {
             Phase::Select { start } => self.select(ui, start),
             Phase::Adjust { sel, drag } => self.adjust(ui, sel, drag),
-            Phase::Arming { region, area, since } => self.arming(ui, region, area, since),
+            Phase::Arming { region, area, since, sized } => self.arming(ui, region, area, since, sized),
             Phase::Recording { rec, area } => self.recording(ui, rec, area),
             Phase::Finishing { rec } => self.finishing(ui, rec),
             Phase::Shrinking { job } => self.shrinking(ui, job),
@@ -841,13 +846,23 @@ impl CaptureApp {
             region,
             area,
             since: Instant::now(),
+            sized: false,
         }
     }
 
     // -- 2. Recording ----------------------------------------------------------
 
-    fn arming(&mut self, ui: &mut egui::Ui, region: Region, area: Rect, since: Instant) -> Phase {
+    fn arming(&mut self, ui: &mut egui::Ui, region: Region, area: Rect, since: Instant, sized: bool) -> Phase {
         let ctx = ui.ctx().clone();
+        if !sized {
+            // Some window managers ignore resizes: give up waiting after a second.
+            if settled(&ctx, hud_size(self.auto())) || since.elapsed() > Duration::from_secs(1) {
+                ctx.request_repaint();
+                return Phase::Arming { region, area, since: Instant::now(), sized: true };
+            }
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return Phase::Arming { region, area, since, sized };
+        }
         let countdown = Duration::from_secs(self.config.countdown_secs.min(10) as u64);
         let total = ARM_DELAY + countdown;
         let left = total.saturating_sub(since.elapsed());
@@ -866,7 +881,7 @@ impl CaptureApp {
         }
         if !left.is_zero() && !(enter && since.elapsed() >= ARM_DELAY) {
             ctx.request_repaint_after(Duration::from_millis(16));
-            return Phase::Arming { region, area, since };
+            return Phase::Arming { region, area, since, sized };
         }
         let c = &self.config;
         let options = Options {
@@ -1133,6 +1148,10 @@ impl CaptureApp {
 
     fn done(&mut self, ui: &mut egui::Ui, mut s: DoneState) -> Phase {
         let ctx = ui.ctx().clone();
+        if !settled(&ctx, toast_size(&s.stats)) && s.last_hover.elapsed() < Duration::from_millis(500) {
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return Phase::Done(Box::new(s));
+        }
         let p = theme::palette(&ctx);
         let card = ctx.content_rect().shrink(M);
         let painter = ui.painter().clone();
@@ -1323,6 +1342,10 @@ impl CaptureApp {
 
     fn failed(&mut self, ui: &mut egui::Ui, message: String, mut last_hover: Instant) -> Phase {
         let ctx = ui.ctx().clone();
+        if !settled(&ctx, error_toast_size(&message)) && last_hover.elapsed() < Duration::from_millis(500) {
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return Phase::Failed { message, last_hover };
+        }
         let p = theme::palette(&ctx);
         let card = ctx.content_rect().shrink(M);
         let painter = ui.painter().clone();
@@ -1450,6 +1473,12 @@ enum HudAction {
     TogglePause,
     Stop,
     Cancel,
+}
+
+/// True once the window has taken the size asked for it.
+fn settled(ctx: &egui::Context, size: Vec2) -> bool {
+    let d = ctx.content_rect().size() - size;
+    d.x.abs() < 2.0 && d.y.abs() < 2.0
 }
 
 fn has_trim(stats: &Stats) -> bool {
