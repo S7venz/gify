@@ -206,11 +206,14 @@ impl Daemon {
             .with_tooltip("gify")
             .with_menu_on_left_click(cfg!(target_os = "macos"));
         if let Some(icon) = icon {
-            builder = if cfg!(target_os = "macos") {
-                builder.with_icon_templated(icon)
-            } else {
-                builder.with_icon(icon)
-            };
+            #[cfg(target_os = "macos")]
+            {
+                builder = builder.with_icon_templated(icon);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                builder = builder.with_icon(icon);
+            }
         }
         self.tray = builder.build().ok();
         self.items = Some(Items {

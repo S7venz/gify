@@ -698,17 +698,22 @@ mod tests {
 
     #[test]
     fn paused_time_is_not_counted() {
+        // Timing-tolerant: CI machines can oversleep a lot.
+        let wall = Instant::now();
         let clock = Clock::new();
         std::thread::sleep(Duration::from_millis(40));
         clock.set_paused(true);
         assert!(clock.is_paused());
         let frozen = clock.now();
+        let pause_start = Instant::now();
         std::thread::sleep(Duration::from_millis(80));
         assert_eq!(clock.now(), frozen);
         clock.set_paused(false);
+        let paused_for = pause_start.elapsed();
         std::thread::sleep(Duration::from_millis(20));
         let t = clock.now();
-        assert!(t >= Duration::from_millis(60) && t < Duration::from_millis(110), "{t:?}");
+        assert!(t >= frozen + Duration::from_millis(20), "{t:?}");
+        assert!(t <= wall.elapsed() - paused_for + Duration::from_millis(1), "{t:?}");
     }
 
     #[test]
