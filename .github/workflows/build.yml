@@ -22,6 +22,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
       - run: cargo build --release
+      - name: Smoke test
+        run: target\release\gify.exe --version
       - run: copy target\release\gify.exe gify-windows-x64.exe
       - uses: actions/upload-artifact@v4
         with:
@@ -44,6 +46,7 @@ jobs:
           lipo -create -output dist/gify \
             target/aarch64-apple-darwin/release/gify \
             target/x86_64-apple-darwin/release/gify
+          dist/gify --version
           scripts/bundle-macos.sh dist/gify dist
           cd dist && ditto -c -k --keepParent gify.app gify-macos.zip
       - uses: actions/upload-artifact@v4
@@ -67,6 +70,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
       - run: cargo build --release
+      - name: Smoke test
+        run: target/release/gify --version
       - run: cp target/release/gify gify-linux-x64
       - uses: actions/upload-artifact@v4
         with:
