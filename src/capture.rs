@@ -32,7 +32,10 @@ use crate::{
 const M: f32 = 12.0;
 const HUD_H: f32 = 44.0;
 const TOAST_W: f32 = 320.0;
-const TOAST_LIFETIME: f32 = 8.0;
+/// Seconds the result toast stays without being hovered, fade included.
+const TOAST_LIFETIME: f32 = 15.0;
+/// Length of the fade-out at the end of the toast's life.
+const TOAST_FADE: f32 = 0.6;
 /// Time given to the window to leave the selected area before frames are taken.
 const ARM_DELAY: Duration = Duration::from_millis(160);
 /// Height of the trim bar in the result toast, spacing included.
@@ -1154,8 +1157,6 @@ impl CaptureApp {
         }
         let p = theme::palette(&ctx);
         let card = ctx.content_rect().shrink(M);
-        let painter = ui.painter().clone();
-        theme::floating(&painter, p, card, 14, p.window);
         let uri = format!("file://{}", s.stats.path.display());
 
         // A trim or shrink finished: swap in the new file.
@@ -1181,9 +1182,18 @@ impl CaptureApp {
         if ctx.input(|i| i.pointer.has_pointer()) || busy {
             s.last_hover = Instant::now();
         }
-        if s.last_hover.elapsed().as_secs_f32() > TOAST_LIFETIME || (!busy && ctx.input(|i| i.key_pressed(Key::Escape))) {
+        let idle = s.last_hover.elapsed().as_secs_f32();
+        if idle > TOAST_LIFETIME || (!busy && ctx.input(|i| i.key_pressed(Key::Escape))) {
             return Phase::Closing;
         }
+        // Fade out over the last moments; hovering brings it back.
+        let fade = ((TOAST_LIFETIME - idle) / TOAST_FADE).clamp(0.0, 1.0);
+        ui.set_opacity(fade);
+        if fade < 1.0 {
+            ctx.request_repaint();
+        }
+        let painter = ui.painter().clone();
+        theme::floating(&painter, p, card, 14, p.window);
 
         // The capture, edge to edge at the top of the card.
         let img_h = toast_image_height(&s.stats);
