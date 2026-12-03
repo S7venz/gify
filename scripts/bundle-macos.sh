@@ -46,6 +46,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Ad-hoc signature so the screen recording permission sticks between launches.
-codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+# Ad-hoc signature with a designated requirement on the bundle identifier
+# only. By default an ad-hoc signature is identified by its hash, which
+# changes with every build: macOS would then forget the screen recording
+# permission after each update and keep asking for it.
+codesign --force --sign - --identifier io.github.s7venz.gify \
+  -r='designated => identifier "io.github.s7venz.gify"' "$APP" >/dev/null 2>&1 || true
 echo "$APP"
