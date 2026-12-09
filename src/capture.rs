@@ -935,10 +935,55 @@ impl CaptureApp {
         Phase::Recording { rec, area }
     }
 
-    /// Dashed frame around the recorded area, made of four click-through
-    /// windows placed just outside of it so they never end up in the file.
-    /// A dark underlay keeps it visible on light content.
+    /// Dashed frame just outside the recorded area, so it never ends up in
+    /// the file.
     fn show_frame(&self, ctx: &egui::Context, area: Rect, dim: bool) {
+        if cfg!(target_os = "windows") {
+            self.show_frame_overlay(ctx, area, dim);
+        } else {
+            self.show_frame_strips(ctx, area, dim);
+        }
+    }
+
+    /// Windows: one transparent, click-through window around the area,
+    /// excluded from capture. Thin strip windows cannot be used there:
+    /// Windows enlarges any window to a minimum size (about 136 × 39 px),
+    /// which made the strips spill over the recorded area.
+    fn show_frame_overlay(&self, ctx: &egui::Context, area: Rect, dim: bool) {
+        let pad = 10.0;
+        let outer = area.expand(pad).intersect(self.monitor_points);
+        let builder = ViewportBuilder::default()
+            .with_title("gify")
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_has_shadow(false)
+            .with_transparent(true)
+            .with_active(false)
+            .with_mouse_passthrough(true)
+            .with_position(outer.min)
+            .with_inner_size(outer.size());
+        let inner = area.translate(-outer.min.to_vec2());
+        let alpha = if dim { 130 } else { 230 };
+        ctx.show_viewport_immediate(ViewportId::from_hash_of("frame"), builder, move |ui, _| {
+            let ctx = ui.ctx().clone();
+            let id = egui::Id::new("frame-protected");
+            if !ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false)) {
+                ctx.send_viewport_cmd(ViewportCommand::ContentProtected(true));
+                ctx.data_mut(|d| d.insert_temp(id, true));
+            }
+            let r = inner.translate(ctx.content_rect().min.to_vec2()).expand(3.0);
+            let painter = ui.painter();
+            painter.rect_stroke(r, 0, Stroke::new(2.0, Color32::from_black_alpha(110)), StrokeKind::Middle);
+            let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+            painter.extend(egui::Shape::dashed_line(&pts, Stroke::new(2.0, Color32::from_white_alpha(alpha)), 6.0, 4.0));
+        });
+    }
+
+    /// macOS and Linux: four thin click-through windows around the area.
+    /// A dark underlay keeps the dashes visible on light content.
+    fn show_frame_strips(&self, ctx: &egui::Context, area: Rect, dim: bool) {
         let t = 2.0;
         let gap = 2.0;
         let o = area.expand(gap);

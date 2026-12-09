@@ -219,8 +219,12 @@ impl SettingsApp {
                 });
             }
             theme::divider(ui);
-            let label = if cfg!(target_os = "macos") { "Taille 1× sur écran Retina" } else { "Taille 1× sur écran haute densité" };
-            theme::row(ui, label, Some("Fichier quatre fois plus léger."), |ui| {
+            let (label, desc) = if cfg!(target_os = "macos") {
+                ("Taille 1× sur écran Retina", "Fichier quatre fois plus léger.")
+            } else {
+                ("Taille 1× sur écran haute densité", "Écrans à 200 %. Fichier quatre fois plus léger.")
+            };
+            theme::row(ui, label, Some(desc), |ui| {
                 theme::toggle(ui, &mut self.config.downscale_hidpi)
             });
             if cfg!(target_os = "macos") {

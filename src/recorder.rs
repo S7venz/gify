@@ -412,8 +412,12 @@ fn target_size(first: &RawFrame, region: Region, opts: Options) -> (u32, u32) {
                 .unwrap_or(1.0)
                 .max(1.0)
         };
-        let logical = (region.width as f32 / unit_scale).round() as u32;
-        w = w.min(logical.max(1));
+        // Only halve on 2× screens. At 125 % or 150 % a fractional downscale
+        // blurs text badly, so those keep their native resolution.
+        if unit_scale >= 1.75 {
+            let logical = (region.width as f32 / unit_scale.round()).round() as u32;
+            w = w.min(logical.max(1));
+        }
     }
     if opts.max_width > 0 {
         w = w.min(opts.max_width);
